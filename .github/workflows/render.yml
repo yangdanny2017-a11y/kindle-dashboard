@@ -1,0 +1,65 @@
+name: Render Kindle Voyage Dashboard
+
+on:
+  schedule:
+    # 北京时间 07:00 - 23:00 每小时更新 1 次（UTC 23:00 与 00:00 - 15:00），夜间暂停
+    - cron: "0 0-15,23 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "render.py"
+      - "config.yaml"
+      - "data/**"
+      - ".github/workflows/render.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "kindle-render"
+  cancel-in-progress: true
+
+jobs:
+  render-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Cache downloaded CJK fonts
+        uses: actions/cache@v4
+        with:
+          path: fonts
+          key: noto-sc-fonts-v1
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Render 1072x1448 grayscale dashboard PNG
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python render.py --output dist/dashboard.png --write-index
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

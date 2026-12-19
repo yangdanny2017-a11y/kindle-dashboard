@@ -1,0 +1,98 @@
+# Kindle Voyage 休眠屏保看板统一配置
+# 所有模块均支持独立开关（enabled: true/false）与超时降级
+
+display:
+  width: 1072
+  height: 1448
+  timezone: "Asia/Shanghai"
+  # 可选：手动指定字体路径；留空时自动探测本地字体或下载 Noto Sans SC
+  font_regular: ""
+  font_bold: ""
+  # 可选：自定义字体缓存目录（默认项目内 fonts/）
+  font_cache_dir: "fonts"
+
+network:
+  timeout_sec: 10
+  user_agent: "KindleVoyageDashboard/1.0 (+https://github.com/)"
+
+modules:
+  # 1. 顶部栏：日期、星期、农历节气 + 城市天气（Open-Meteo 免 Key）
+  weather:
+    enabled: true
+    city: "重庆"
+    latitude: 29.5630
+    longitude: 106.5516
+    unit: "celsius"
+
+  # 2. 中上区：加密核心行情（OKX 公开 v5 主源 + CoinGecko 兜底）+ 市场温度计
+  crypto:
+    enabled: true
+    vs_currency: "usd"
+    coins:
+      - symbol: "BTC"
+        name: "Bitcoin"
+        coingecko_id: "bitcoin"
+        okx_inst: "BTC-USDT"
+        okx_swap_inst: "BTC-USDT-SWAP"
+      - symbol: "ETH"
+        name: "Ethereum"
+        coingecko_id: "ethereum"
+        okx_inst: "ETH-USDT"
+        okx_swap_inst: "ETH-USDT-SWAP"
+      - symbol: "SOL"
+        name: "Solana"
+        coingecko_id: "solana"
+        okx_inst: "SOL-USDT"
+        okx_swap_inst: "SOL-USDT-SWAP"
+    show_fear_greed: true
+    show_funding_rate: true
+    show_ma200_rv14: true
+    show_breadth: true
+    funding_extreme_high_pct: 30.0
+    funding_extreme_low_pct: -15.0
+    ma_long_days: 200
+    rv_days: 14
+    breadth_ma_days: 30
+    breadth_coins:
+      - "BTC-USDT"
+      - "ETH-USDT"
+      - "SOL-USDT"
+      - "BNB-USDT"
+      - "XRP-USDT"
+      - "ADA-USDT"
+      - "DOGE-USDT"
+      - "AVAX-USDT"
+      - "LINK-USDT"
+      - "DOT-USDT"
+
+  # 3. 中下区：每日 AI / 科技 3 条速览（免 Key 直出；配置 OPENAI_API_KEY/GEMINI_API_KEY 可自动浓缩中文）
+  news:
+    enabled: true
+    title: "AI · 科技速览"
+    max_items: 3
+    max_summary_chars: 26
+    # AI 可选摘要模式：auto（检测到 Key 才调用） / off（始终保留原标题）
+    ai_summary: "auto"
+    openai_model: "gpt-4o-mini"
+    gemini_model: "gemini-2.0-flash"
+    feeds:
+      - name: "少数派"
+        url: "https://sspai.com/feed"
+        lang: "zh"
+      - name: "36氪"
+        url: "https://36kr.com/feed"
+        lang: "zh"
+      - name: "Hacker News"
+        url: "https://hnrss.org/frontpage?count=8"
+        lang: "en"
+      - name: "HN AI"
+        url: "https://hnrss.org/newest?q=AI+OR+LLM&points=50&count=8"
+        lang: "en"
+
+  # 4. 底部区：个人读书划线随机卡片（优先 My Clippings.txt，兜底 quotes.txt）
+  quote:
+    enabled: true
+    clippings_path: "data/My Clippings.txt"
+    fallback_path: "data/quotes.txt"
+    min_chars: 20
+    max_chars: 90

@@ -1,0 +1,556 @@
+--[[
+  screensaver_sync.koplugin - KOReader 轻量无侵入看板壁纸同步插件
+  适用环境：Kindle Voyage (5.13.6) + KOReader v2026.07.1 (kindlepw2)
+  安全红线：
+    - 仅操作 /mnt/us/koreader/ 用户区路径
+    - 不执行 mntroot rw，不修改根分区，不杀系统进程
+    - 优先使用 KOReader 内置 LuaSec/OpenSSL（若插件目录存在 cacert.pem 则自动加载）
+    - 支持 ETag/If-None-Match 304 省电跳过、低电量 (<15%) 跳过、原子写入防破图
+]]
+
+local DataStorage = require("datastorage")
+local Device = require("device")
+local Dispatcher = require("dispatcher")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local LuaSettings = require("luasettings")
+local NetworkMgr = require("ui/network/manager")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
+local socketutil = require("socketutil")
+local util = require("util")
+local _ = require("gettext")
+
+local http = require("socket.http")
+local ltn12 = require("ltn12")
+local https_ok, https = pcall(require, "ssl.https")
+
+local PNG_SIG = "\137PNG\r\n\026\n"
+local MIN_PNG_BYTES = 1024
+local DEFAULT_DASHBOARD_URL = "https://yangdanny2017-a11y.github.io/kindle-dashboard/dashboard.png"
+local DEFAULT_MIN_BATTERY = 15
+local DEFAULT_INTERVAL_MIN = 60
+local DEFAULT_TIMEOUT_SEC = 10
+local SUSPEND_MAX_TIMEOUT_SEC = 6
+local MAX_REDIRECTS = 3
+
+local ScreensaverSync = WidgetContainer:extend{
+    name = "screensaver_sync",
+    is_doc_only = false,
+}
+
+function ScreensaverSync:init()
+    self.settings_path = DataStorage:getSettingsDir() .. "/screensaver_sync.lua"
+    self.settings = LuaSettings:open(self.settings_path)
+    self.default_target = DataStorage:getDataDir() .. "/screensavers/dashboard.png"
+    self.plugin_dir = self.path or (DataStorage:getDataDir() .. "/plugins/screensaver_sync.koplugin")
+    self.cafile = self.plugin_dir .. "/cacert.pem"
+    self.is_syncing = false
+
+    self:registerDispatcherActions()
+    self.ui.menu:registerToMainMenu(self)
+end
+
+function ScreensaverSync:registerDispatcherActions()
+    Dispatcher:registerAction("screensaver_sync_now", {
+        category = "none",
+        event = "ScreensaverSyncNow",
+        title = _("立即同步看板壁纸"),
+        general = true,
+    })
+end
+
+function ScreensaverSync:getSetting(key, default)
+    local val = self.settings:readSetting(key)
+    if val == nil then
+        return default
+    end
+    return val
+end
+
+function ScreensaverSync:saveSetting(key, val)
+    self.settings:saveSetting(key, val)
+    self.settings:flush()
+end
+
+function ScreensaverSync:getTargetPath()
+    return self:getSetting("target_path", self.default_target)
+end
+
+function ScreensaverSync:getBatteryCapacity()
+    local ok, cap = pcall(function()
+        if Device:hasBattery() then
+            local powerd = Device:getPowerDevice()
+            if powerd and powerd.getCapacity then
+                return powerd:getCapacity()
+            end
+        end
+        return 100
+    end)
+    if ok and type(cap) == "number" then
+        return cap
+    end
+    return 100
+end
+
+function ScreensaverSync:ensureParentDir(file_path)
+    local dir = file_path:match("^(.*)/[^/]+$")
+    if not dir or dir == "" then
+        return false
+    end
+    if lfs.attributes(dir, "mode") == "directory" then
+        return true
+    end
+    local ok = pcall(function()
+        util.makePath(dir)
+    end)
+    if ok and lfs.attributes(dir, "mode") == "directory" then
+        return true
+    end
+    return lfs.mkdir(dir) ~= nil
+end
+
+function ScreensaverSync:verifyPngFile(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return false, "无法打开临时文件"
+    end
+    local size = f:seek("end")
+    if not size or size < MIN_PNG_BYTES then
+        f:close()
+        return false, "文件过小(" .. tostring(size or 0) .. "B)"
+    end
+    f:seek("set", 0)
+    local head = f:read(8)
+    f:close()
+    if head ~= PNG_SIG then
+        return false, "非合法 PNG 文件头"
+    end
+    return true, size
+end
+
+function ScreensaverSync:recordResult(status, err_msg, keep_etag)
+    local now_str = os.date("%Y-%m-%d %H:%M:%S")
+    self.settings:saveSetting("last_attempt_ts", os.time())
+    self.settings:saveSetting("last_status", tostring(status or ""))
+    self.settings:saveSetting("last_error", tostring(err_msg or ""))
+    if not err_msg or err_msg == "" then
+        self.settings:saveSetting("last_sync_str", now_str)
+    end
+    if not keep_etag then
+        self.settings:saveSetting("etag", "")
+    end
+    self.settings:flush()
+end
+
+function ScreensaverSync:doHttpGet(url, etag, tmp_path, timeout_sec, redirects)
+    redirects = redirects or 0
+    if redirects > MAX_REDIRECTS then
+        return nil, nil, "重定向次数过多"
+    end
+
+    local is_https = url:match("^https://") ~= nil
+    if is_https and not https_ok then
+        return nil, nil, "KOReader 未加载 ssl.https 模块"
+    end
+
+    local f, ferr = io.open(tmp_path, "wb")
+    if not f then
+        return nil, nil, "无法创建临时文件: " .. tostring(ferr)
+    end
+
+    local headers = {
+        ["User-Agent"] = "KOReader-ScreensaverSync/1.0",
+        ["Accept"] = "image/png,image/*;q=0.8,*/*;q=0.5",
+    }
+    if etag and etag ~= "" then
+        headers["If-None-Match"] = etag
+    end
+
+    local req = {
+        url = url,
+        method = "GET",
+        headers = headers,
+        sink = ltn12.sink.file(f),
+        redirect = false,
+    }
+
+    if is_https then
+        req.protocol = "any"
+        req.options = { "all", "no_sslv2", "no_sslv3" }
+        if lfs.attributes(self.cafile, "mode") == "file" then
+            req.cafile = self.cafile
+            req.verify = "peer"
+        end
+    end
+
+    socketutil:set_timeout(timeout_sec, timeout_sec)
+    local ok, code, resp_headers = pcall(function()
+        if is_https then
+            return https.request(req)
+        end
+        return http.request(req)
+    end)
+    socketutil:reset_timeout()
+
+    if not ok then
+        os.remove(tmp_path)
+        return nil, nil, "请求异常: " .. tostring(code)
+    end
+
+    local status_code = tonumber(code)
+    if not status_code then
+        os.remove(tmp_path)
+        return nil, nil, "网络失败: " .. tostring(code)
+    end
+
+    -- 处理 301/302/303/307/308 跳转
+    if (status_code == 301 or status_code == 302 or status_code == 303 or status_code == 307 or status_code == 308)
+        and resp_headers and (resp_headers["location"] or resp_headers["Location"]) then
+        os.remove(tmp_path)
+        local loc = resp_headers["location"] or resp_headers["Location"]
+        return self:doHttpGet(loc, etag, tmp_path, timeout_sec, redirects + 1)
+    end
+
+    return status_code, resp_headers, nil
+end
+
+function ScreensaverSync:syncNow(manual, max_timeout_override)
+    if self.is_syncing then
+        return false, "正在同步中"
+    end
+
+    local url = tostring(self:getSetting("url", DEFAULT_DASHBOARD_URL) or DEFAULT_DASHBOARD_URL):gsub("^%s+", ""):gsub("%s+$", "")
+    if url == "" then
+        self:recordResult("未配置 URL", "请先在菜单中填写 dashboard.png 直链", true)
+        if manual then
+            UIManager:show(InfoMessage:new{
+                text = _("请先在菜单「工具 → 看板屏保同步」中设置图片直链 URL。"),
+                timeout = 4,
+            })
+        end
+        return false, "未配置 URL"
+    end
+
+    -- 低电量保护 (< 15%)
+    local min_bat = tonumber(self:getSetting("min_battery", DEFAULT_MIN_BATTERY)) or DEFAULT_MIN_BATTERY
+    local cap = self:getBatteryCapacity()
+    if cap < min_bat then
+        local msg = string.format("电量 %d%% 低于 %d%%，已跳过同步", cap, min_bat)
+        logger.info("ScreensaverSync:", msg)
+        self:recordResult("低电量跳过", msg, true)
+        if manual then
+            UIManager:show(InfoMessage:new{ text = msg, timeout = 3 })
+        end
+        return false, msg
+    end
+
+    -- 联网状态检查（自动模式不弹窗、不强开 Wi-Fi）
+    if not NetworkMgr:isConnected() then
+        local msg = "当前未连接 Wi-Fi"
+        logger.info("ScreensaverSync:", msg)
+        if manual then
+            UIManager:show(InfoMessage:new{
+                text = _("当前未连接 Wi-Fi，无法同步看板壁纸。"),
+                timeout = 3,
+            })
+        end
+        return false, msg
+    end
+
+    local target_path = self:getTargetPath()
+    if not self:ensureParentDir(target_path) then
+        local msg = "无法创建目录: " .. tostring(target_path)
+        logger.warn("ScreensaverSync:", msg)
+        self:recordResult("目录错误", msg, true)
+        return false, msg
+    end
+
+    local tmp_path = target_path .. ".tmp"
+    local etag = tostring(self:getSetting("etag", "") or "")
+    local timeout_sec = tonumber(self:getSetting("timeout_sec", DEFAULT_TIMEOUT_SEC)) or DEFAULT_TIMEOUT_SEC
+    if max_timeout_override and timeout_sec > max_timeout_override then
+        timeout_sec = max_timeout_override
+    end
+    if timeout_sec > DEFAULT_TIMEOUT_SEC then
+        timeout_sec = DEFAULT_TIMEOUT_SEC
+    end
+
+    self.is_syncing = true
+    local status_code, resp_headers, err = self:doHttpGet(url, etag, tmp_path, timeout_sec, 0)
+    self.is_syncing = false
+
+    if err then
+        logger.warn("ScreensaverSync:", err)
+        self:recordResult("同步失败", err, true)
+        if manual then
+            UIManager:show(InfoMessage:new{
+                text = _("看板同步失败：") .. err,
+                timeout = 4,
+            })
+        end
+        return false, err
+    end
+
+    if status_code == 304 then
+        os.remove(tmp_path)
+        self:recordResult("304 未变化（跳过写入）", "", true)
+        logger.info("ScreensaverSync: 304 Not Modified, skip write")
+        if manual then
+            UIManager:show(InfoMessage:new{
+                text = _("看板已是最新（304），无需重复写入。"),
+                timeout = 2,
+            })
+        end
+        return true, "304"
+    end
+
+    if status_code ~= 200 then
+        os.remove(tmp_path)
+        local msg = "HTTP 状态码 " .. tostring(status_code)
+        logger.warn("ScreensaverSync:", msg)
+        self:recordResult("同步失败", msg, true)
+        if manual then
+            UIManager:show(InfoMessage:new{
+                text = _("看板同步失败：") .. msg,
+                timeout = 4,
+            })
+        end
+        return false, msg
+    end
+
+    local valid, vinfo = self:verifyPngFile(tmp_path)
+    if not valid then
+        os.remove(tmp_path)
+        local msg = "校验失败：" .. tostring(vinfo)
+        logger.warn("ScreensaverSync:", msg)
+        self:recordResult("文件校验失败", msg, true)
+        if manual then
+            UIManager:show(InfoMessage:new{
+                text = _("下载的不是有效 PNG，已保留旧壁纸：") .. tostring(vinfo),
+                timeout = 4,
+            })
+        end
+        return false, msg
+    end
+
+    -- 原子替换目标文件（保护旧壁纸不破图）
+    local ren_ok, ren_err = os.rename(tmp_path, target_path)
+    if not ren_ok then
+        -- 某些 FAT32 实现若目标已存在需先 remove 再 rename
+        os.remove(target_path)
+        ren_ok, ren_err = os.rename(tmp_path, target_path)
+    end
+    if not ren_ok then
+        os.remove(tmp_path)
+        local msg = "覆盖写入失败: " .. tostring(ren_err)
+        logger.warn("ScreensaverSync:", msg)
+        self:recordResult("写入失败", msg, true)
+        return false, msg
+    end
+
+    local new_etag = ""
+    if resp_headers then
+        new_etag = resp_headers["etag"] or resp_headers["ETag"] or ""
+    end
+    self.settings:saveSetting("etag", tostring(new_etag))
+    self:recordResult(string.format("成功 (200, %d KB)", math.floor(vinfo / 1024)), "", true)
+    logger.info("ScreensaverSync: updated", target_path, vinfo, "bytes")
+
+    if manual then
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("看板壁纸已更新（%d KB）。"), math.floor(vinfo / 1024)),
+            timeout = 2,
+        })
+    end
+    return true, "200"
+end
+
+function ScreensaverSync:maybeAutoSync(reason, max_timeout_override)
+    if not self:getSetting("auto_sync", true) then
+        return
+    end
+    local interval_min = tonumber(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) or DEFAULT_INTERVAL_MIN
+    local last_ts = tonumber(self:getSetting("last_attempt_ts", 0)) or 0
+    local elapsed = os.time() - last_ts
+    if elapsed < interval_min * 60 then
+        return
+    end
+    logger.info("ScreensaverSync: auto sync triggered by", reason)
+    self:syncNow(false, max_timeout_override)
+end
+
+-- QuickUI / Dispatcher 快捷动作入口
+function ScreensaverSync:onScreensaverSyncNow()
+    self:syncNow(true)
+    return true
+end
+
+function ScreensaverSync:onNetworkConnected()
+    self:maybeAutoSync("network_connected", DEFAULT_TIMEOUT_SEC)
+end
+
+function ScreensaverSync:onResume()
+    self:maybeAutoSync("resume", DEFAULT_TIMEOUT_SEC)
+end
+
+function ScreensaverSync:onSuspend()
+    -- 休眠前只做短超时静默同步（≤6 秒），绝不阻塞休眠
+    self:maybeAutoSync("suspend", SUSPEND_MAX_TIMEOUT_SEC)
+end
+
+function ScreensaverSync:showUrlDialog()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("设置看板图片直链 URL"),
+        input = self:getSetting("url", DEFAULT_DASHBOARD_URL),
+        input_hint = DEFAULT_DASHBOARD_URL,
+        description = _("支持任意 HTTPS/HTTP 直链（GitHub Pages / Cloudflare Pages 等），修改后建议正常退出 KOReader 落盘。"),
+        buttons = {
+            {
+                {
+                    text = _("取消"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("保存"),
+                    is_enter_default = true,
+                    callback = function()
+                        local val = dialog:getInputText() or ""
+                        val = val:gsub("^%s+", ""):gsub("%s+$", "")
+                        self.settings:saveSetting("url", val)
+                        self.settings:saveSetting("etag", "")
+                        self.settings:flush()
+                        UIManager:close(dialog)
+                        UIManager:show(InfoMessage:new{
+                            text = _("已保存看板 URL（并清空旧 ETag）。"),
+                            timeout = 2,
+                        })
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function ScreensaverSync:showIntervalDialog()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("自动同步间隔（分钟）"),
+        input = tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)),
+        input_type = "number",
+        buttons = {
+            {
+                {
+                    text = _("取消"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("保存"),
+                    is_enter_default = true,
+                    callback = function()
+                        local n = tonumber(dialog:getInputText())
+                        if n and n >= 10 then
+                            self:saveSetting("interval_min", math.floor(n))
+                            UIManager:close(dialog)
+                            UIManager:show(InfoMessage:new{
+                                text = string.format(_("同步间隔已设为 %d 分钟。"), math.floor(n)),
+                                timeout = 2,
+                            })
+                        else
+                            UIManager:show(InfoMessage:new{
+                                text = _("请输入不小于 10 的数字（分钟）。"),
+                                timeout = 2,
+                            })
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function ScreensaverSync:showStatusDialog()
+    local has_ca = lfs.attributes(self.cafile, "mode") == "file" and "已加载 cacert.pem" or "使用内置 TLS"
+    local text = table.concat({
+        "目标文件：" .. self:getTargetPath(),
+        "图片 URL：" .. (self:getSetting("url", DEFAULT_DASHBOARD_URL) ~= "" and self:getSetting("url", DEFAULT_DASHBOARD_URL) or "（未设置）"),
+        "自动同步：" .. (self:getSetting("auto_sync", true) and "开启" or "关闭"),
+        "同步间隔：" .. tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) .. " 分钟",
+        "当前电量：" .. tostring(self:getBatteryCapacity()) .. "%（阈值 <15% 跳过）",
+        "TLS 证书：" .. has_ca,
+        "ETag：" .. (self:getSetting("etag", "") ~= "" and self:getSetting("etag", "") or "（无）"),
+        "上次成功：" .. tostring(self:getSetting("last_sync_str", "从未同步")),
+        "上次状态：" .. tostring(self:getSetting("last_status", "无")),
+        "最近错误：" .. (self:getSetting("last_error", "") ~= "" and self:getSetting("last_error", "") or "无"),
+    }, "\n")
+    UIManager:show(InfoMessage:new{
+        text = text,
+    })
+end
+
+function ScreensaverSync:addToMainMenu(menu_items)
+    menu_items.screensaver_sync = {
+        text = _("看板屏保同步"),
+        sorting_hint = "tools",
+        sub_item_table = {
+            {
+                text = _("立即同步看板壁纸"),
+                callback = function()
+                    self:syncNow(true)
+                end,
+            },
+            {
+                text = _("设置图片直链 URL"),
+                callback = function()
+                    self:showUrlDialog()
+                end,
+            },
+            {
+                text = _("启用自动同步（休眠前/唤醒）"),
+                checked_func = function()
+                    return self:getSetting("auto_sync", true)
+                end,
+                callback = function()
+                    self:saveSetting("auto_sync", not self:getSetting("auto_sync", true))
+                end,
+            },
+            {
+                text = _("设置自动同步间隔（分钟）"),
+                callback = function()
+                    self:showIntervalDialog()
+                end,
+            },
+            {
+                text = _("查看同步状态与日志"),
+                callback = function()
+                    self:showStatusDialog()
+                end,
+            },
+            {
+                text = _("清空 ETag（下次强制重拉）"),
+                callback = function()
+                    self:saveSetting("etag", "")
+                    UIManager:show(InfoMessage:new{
+                        text = _("已清空 ETag，下次同步将重新拉取完整图片。"),
+                        timeout = 2,
+                    })
+                end,
+            },
+        },
+    }
+end
+
+return ScreensaverSync

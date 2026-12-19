@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# 渲染产物与缓存（预览图与运行时字体缓存不入库）
+preview_dashboard.png
+dist/
+fonts/
+cache/
+*.tmp
+*.log
+
+# 严禁将任何 Kindle 备份文件纳入 Git 仓库
+kindle_bak/
+**/kindle_bak/
+*.bak
+*.backup
+*.orig
+*.bin
+*.img
+
+# 个人隐私笔记：默认仅保留脱敏示例，避免误提交完整划线
+data/My Clippings.txt
+
+# 本地环境与密钥
+.env
+.env.*
+*.pem
+!koreader_plugin/screensaver_sync.koplugin/cacert.pem.README.md
+
+# OS / 编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
