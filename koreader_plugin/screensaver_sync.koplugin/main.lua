@@ -145,6 +145,21 @@ function ScreensaverSync:recordResult(status, err_msg, keep_etag)
     self.settings:flush()
 end
 
+function ScreensaverSync:resolveCaFile()
+    local candidates = {
+        self.cafile,
+        DataStorage:getFullDataDir() .. "/ca-bundle.crt",
+        DataStorage:getDataDir() .. "/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+    }
+    for _, p in ipairs(candidates) do
+        if p and lfs.attributes(p, "mode") == "file" then
+            return p
+        end
+    end
+    return nil
+end
+
 function ScreensaverSync:doHttpGet(url, etag, tmp_path, timeout_sec, redirects)
     redirects = redirects or 0
     if redirects > MAX_REDIRECTS then
@@ -177,17 +192,25 @@ function ScreensaverSync:doHttpGet(url, etag, tmp_path, timeout_sec, redirects)
         redirect = false,
     }
 
+    local insecure = self:getSetting("tls_insecure", false) == true
+    local ca_found = nil
     if is_https then
         req.protocol = "any"
         req.options = { "all", "no_sslv2", "no_sslv3" }
-        if lfs.attributes(self.cafile, "mode") == "file" then
-            req.cafile = self.cafile
-            req.verify = "peer"
+        if insecure then
+            req.verify = "none"
+        else
+            ca_found = self:resolveCaFile()
+            if ca_found then
+                req.cafile = ca_found
+                req.verify = "peer"
+            end
         end
     end
 
     socketutil:set_timeout(timeout_sec, timeout_sec)
-    local ok, code, resp_headers = pcall(function()
+    -- table 形式调用返回 4 个值：res (成功为 1, 失败为 nil), code (HTTP状态码或错误原因), headers, status_line
+    local pcall_ok, res, code, resp_headers, status_line = pcall(function()
         if is_https then
             return https.request(req)
         end
@@ -195,15 +218,35 @@ function ScreensaverSync:doHttpGet(url, etag, tmp_path, timeout_sec, redirects)
     end)
     socketutil:reset_timeout()
 
-    if not ok then
+    logger.info(
+        "ScreensaverSync: doHttpGet",
+        "url=", url,
+        "pcall_ok=", tostring(pcall_ok),
+        "res=", tostring(res),
+        "code=", tostring(code),
+        "status=", tostring(status_line),
+        "insecure=", tostring(insecure),
+        "ca=", tostring(ca_found or "none")
+    )
+
+    if not pcall_ok then
         os.remove(tmp_path)
-        return nil, nil, "请求异常: " .. tostring(code)
+        return nil, nil, "请求异常: " .. tostring(res)
+    end
+
+    if not res then
+        os.remove(tmp_path)
+        local err_txt = tostring(code or "unknown")
+        if err_txt:lower():find("cert") or err_txt:lower():find("issuer") or err_txt:lower():find("verify") then
+            err_txt = err_txt .. "（可在菜单开启「跳过 TLS 校验」兜底或放置 cacert.pem）"
+        end
+        return nil, nil, "网络/TLS 失败: " .. err_txt
     end
 
     local status_code = tonumber(code)
     if not status_code then
         os.remove(tmp_path)
-        return nil, nil, "网络失败: " .. tostring(code)
+        return nil, nil, string.format("无效 HTTP 状态: res=%s code=%s status=%s", tostring(res), tostring(code), tostring(status_line))
     end
 
     -- 处理 301/302/303/307/308 跳转
@@ -483,14 +526,23 @@ function ScreensaverSync:showIntervalDialog()
 end
 
 function ScreensaverSync:showStatusDialog()
-    local has_ca = lfs.attributes(self.cafile, "mode") == "file" and "已加载 cacert.pem" or "使用内置 TLS"
+    local insecure = self:getSetting("tls_insecure", false) == true
+    local ca_found = self:resolveCaFile()
+    local tls_desc
+    if insecure then
+        tls_desc = "已跳过校验 (verify=none)"
+    elseif ca_found then
+        tls_desc = "已校验 (" .. ca_found .. ")"
+    else
+        tls_desc = "使用内置 TLS（未见外部 CA）"
+    end
     local text = table.concat({
         "目标文件：" .. self:getTargetPath(),
         "图片 URL：" .. (self:getSetting("url", DEFAULT_DASHBOARD_URL) ~= "" and self:getSetting("url", DEFAULT_DASHBOARD_URL) or "（未设置）"),
         "自动同步：" .. (self:getSetting("auto_sync", true) and "开启" or "关闭"),
         "同步间隔：" .. tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) .. " 分钟",
         "当前电量：" .. tostring(self:getBatteryCapacity()) .. "%（阈值 <15% 跳过）",
-        "TLS 证书：" .. has_ca,
+        "TLS 证书：" .. tls_desc,
         "ETag：" .. (self:getSetting("etag", "") ~= "" and self:getSetting("etag", "") or "（无）"),
         "上次成功：" .. tostring(self:getSetting("last_sync_str", "从未同步")),
         "上次状态：" .. tostring(self:getSetting("last_status", "无")),
@@ -537,6 +589,15 @@ function ScreensaverSync:addToMainMenu(menu_items)
                 text = _("查看同步状态与日志"),
                 callback = function()
                     self:showStatusDialog()
+                end,
+            },
+            {
+                text = _("跳过 TLS 证书校验（老固件兜底）"),
+                checked_func = function()
+                    return self:getSetting("tls_insecure", false) == true
+                end,
+                callback = function()
+                    self:saveSetting("tls_insecure", not (self:getSetting("tls_insecure", false) == true))
                 end,
             },
             {
