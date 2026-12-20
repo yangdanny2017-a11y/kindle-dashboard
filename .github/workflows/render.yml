@@ -2,8 +2,8 @@ name: Render Kindle Voyage Dashboard
 
 on:
   schedule:
-    # 北京时间 07:00 - 23:00 每小时更新 1 次（UTC 23:00 与 00:00 - 15:00），夜间暂停
-    - cron: "0 0-15,23 * * *"
+    # 全天 24 小时每小时 07 分更新（避开整点拥堵）
+    - cron: "7 * * * *"
   workflow_dispatch:
   push:
     branches:
