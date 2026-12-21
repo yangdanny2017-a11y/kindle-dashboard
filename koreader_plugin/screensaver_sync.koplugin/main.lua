@@ -33,7 +33,8 @@ local DEFAULT_DASHBOARD_URL = "https://yangdanny2017-a11y.github.io/kindle-dashb
 local DEFAULT_MIN_BATTERY = 15
 local DEFAULT_INTERVAL_MIN = 60
 local DEFAULT_TIMEOUT_SEC = 10
-local SUSPEND_MAX_TIMEOUT_SEC = 6
+local FAIL_COOLDOWN_SEC = 30
+local POLL_INTERVAL_SEC = 600
 local MAX_REDIRECTS = 3
 
 local ScreensaverSync = WidgetContainer:extend{
@@ -43,14 +44,66 @@ local ScreensaverSync = WidgetContainer:extend{
 
 function ScreensaverSync:init()
     self.settings_path = DataStorage:getSettingsDir() .. "/screensaver_sync.lua"
-    self.settings = LuaSettings:open(self.settings_path)
+    self:reloadSettings()
     self.default_target = DataStorage:getDataDir() .. "/screensavers/dashboard.png"
     self.plugin_dir = self.path or (DataStorage:getDataDir() .. "/plugins/screensaver_sync.koplugin")
     self.cafile = self.plugin_dir .. "/cacert.pem"
     self.is_syncing = false
+    self.pending_callbacks = {}
 
     self:registerDispatcherActions()
     self.ui.menu:registerToMainMenu(self)
+
+    -- 启动/切换实例后延迟 5 秒尝试一次，并启动亮屏保底轮询
+    self:scheduleOnce("init_5s", 5, function()
+        self:maybeAutoSync("init_5s", DEFAULT_TIMEOUT_SEC)
+    end)
+    self:schedulePollTimer()
+end
+
+function ScreensaverSync:reloadSettings()
+    if self.settings_path then
+        self.settings = LuaSettings:open(self.settings_path)
+    end
+end
+
+function ScreensaverSync:scheduleOnce(key, delay_sec, fn)
+    if not self.pending_callbacks then
+        self.pending_callbacks = {}
+    end
+    local prev = self.pending_callbacks[key]
+    if prev then
+        UIManager:unschedule(prev)
+        self.pending_callbacks[key] = nil
+    end
+    local wrapped
+    wrapped = function()
+        if self.pending_callbacks and self.pending_callbacks[key] == wrapped then
+            self.pending_callbacks[key] = nil
+        end
+        fn()
+    end
+    self.pending_callbacks[key] = wrapped
+    UIManager:scheduleIn(delay_sec, wrapped)
+end
+
+function ScreensaverSync:schedulePollTimer()
+    self:scheduleOnce("poll_timer", POLL_INTERVAL_SEC, function()
+        self:maybeAutoSync("timer", DEFAULT_TIMEOUT_SEC)
+        self:schedulePollTimer()
+    end)
+end
+
+function ScreensaverSync:unscheduleAll()
+    if not self.pending_callbacks then
+        return
+    end
+    for key, cb in pairs(self.pending_callbacks) do
+        if cb then
+            UIManager:unschedule(cb)
+        end
+        self.pending_callbacks[key] = nil
+    end
 end
 
 function ScreensaverSync:registerDispatcherActions()
@@ -71,6 +124,7 @@ function ScreensaverSync:getSetting(key, default)
 end
 
 function ScreensaverSync:saveSetting(key, val)
+    self:reloadSettings()
     self.settings:saveSetting(key, val)
     self.settings:flush()
 end
@@ -131,13 +185,23 @@ function ScreensaverSync:verifyPngFile(path)
     return true, size
 end
 
-function ScreensaverSync:recordResult(status, err_msg, keep_etag)
-    local now_str = os.date("%Y-%m-%d %H:%M:%S")
-    self.settings:saveSetting("last_attempt_ts", os.time())
+function ScreensaverSync:recordResult(status, err_msg, keep_etag, outcome, reason)
+    self:reloadSettings()
+    local now_ts = os.time()
+    local now_str = os.date("%Y-%m-%d %H:%M:%S", now_ts)
+    self.settings:saveSetting("last_attempt_ts", now_ts)
+    self.settings:saveSetting("last_attempt_str", now_str)
     self.settings:saveSetting("last_status", tostring(status or ""))
     self.settings:saveSetting("last_error", tostring(err_msg or ""))
-    if not err_msg or err_msg == "" then
+    if reason and reason ~= "" then
+        self.settings:saveSetting("last_trigger", tostring(reason))
+    end
+    if outcome == "success" then
+        self.settings:saveSetting("last_success_ts", now_ts)
         self.settings:saveSetting("last_sync_str", now_str)
+        self.settings:saveSetting("last_fail_ts", 0)
+    elseif outcome == "fail" then
+        self.settings:saveSetting("last_fail_ts", now_ts)
     end
     if not keep_etag then
         self.settings:saveSetting("etag", "")
@@ -260,21 +324,24 @@ function ScreensaverSync:doHttpGet(url, etag, tmp_path, timeout_sec, redirects)
     return status_code, resp_headers, nil
 end
 
-function ScreensaverSync:syncNow(manual, max_timeout_override)
+function ScreensaverSync:syncNow(manual, max_timeout_override, reason)
     if self.is_syncing then
-        return false, "正在同步中"
+        return false, "busy"
     end
+
+    reason = reason or (manual and "manual" or "auto")
+    self:reloadSettings()
 
     local url = tostring(self:getSetting("url", DEFAULT_DASHBOARD_URL) or DEFAULT_DASHBOARD_URL):gsub("^%s+", ""):gsub("%s+$", "")
     if url == "" then
-        self:recordResult("未配置 URL", "请先在菜单中填写 dashboard.png 直链", true)
+        self:recordResult("未配置 URL", "请先在菜单中填写 dashboard.png 直链", true, "skip", reason)
         if manual then
             UIManager:show(InfoMessage:new{
                 text = _("请先在菜单「工具 → 看板屏保同步」中设置图片直链 URL。"),
                 timeout = 4,
             })
         end
-        return false, "未配置 URL"
+        return false, "no_url"
     end
 
     -- 低电量保护 (< 15%)
@@ -283,31 +350,31 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
     if cap < min_bat then
         local msg = string.format("电量 %d%% 低于 %d%%，已跳过同步", cap, min_bat)
         logger.info("ScreensaverSync:", msg)
-        self:recordResult("低电量跳过", msg, true)
+        self:recordResult("低电量跳过", msg, true, "skip", reason)
         if manual then
             UIManager:show(InfoMessage:new{ text = msg, timeout = 3 })
         end
-        return false, msg
+        return false, "low_battery"
     end
 
-    -- 联网状态检查（自动模式不弹窗、不强开 Wi-Fi）
+    -- 联网状态检查：未连网跳过时不写任何冷却时间戳（绝不锁死后续自动重试）
     if not NetworkMgr:isConnected() then
         local msg = "当前未连接 Wi-Fi"
-        logger.info("ScreensaverSync:", msg)
+        logger.info("ScreensaverSync:", msg, "trigger=", reason)
         if manual then
             UIManager:show(InfoMessage:new{
                 text = _("当前未连接 Wi-Fi，无法同步看板壁纸。"),
                 timeout = 3,
             })
         end
-        return false, msg
+        return false, "no_wifi"
     end
 
     local target_path = self:getTargetPath()
     if not self:ensureParentDir(target_path) then
         local msg = "无法创建目录: " .. tostring(target_path)
         logger.warn("ScreensaverSync:", msg)
-        self:recordResult("目录错误", msg, true)
+        self:recordResult("目录错误", msg, true, "fail", reason)
         return false, msg
     end
 
@@ -327,7 +394,7 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
 
     if err then
         logger.warn("ScreensaverSync:", err)
-        self:recordResult("同步失败", err, true)
+        self:recordResult("同步失败", err, true, "fail", reason)
         if manual then
             UIManager:show(InfoMessage:new{
                 text = _("看板同步失败：") .. err,
@@ -339,8 +406,8 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
 
     if status_code == 304 then
         os.remove(tmp_path)
-        self:recordResult("304 未变化（跳过写入）", "", true)
-        logger.info("ScreensaverSync: 304 Not Modified, skip write")
+        self:recordResult("304 未变化（跳过写入）", "", true, "success", reason)
+        logger.info("ScreensaverSync: 304 Not Modified, skip write, trigger=", reason)
         if manual then
             UIManager:show(InfoMessage:new{
                 text = _("看板已是最新（304），无需重复写入。"),
@@ -354,7 +421,7 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
         os.remove(tmp_path)
         local msg = "HTTP 状态码 " .. tostring(status_code)
         logger.warn("ScreensaverSync:", msg)
-        self:recordResult("同步失败", msg, true)
+        self:recordResult("同步失败", msg, true, "fail", reason)
         if manual then
             UIManager:show(InfoMessage:new{
                 text = _("看板同步失败：") .. msg,
@@ -369,7 +436,7 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
         os.remove(tmp_path)
         local msg = "校验失败：" .. tostring(vinfo)
         logger.warn("ScreensaverSync:", msg)
-        self:recordResult("文件校验失败", msg, true)
+        self:recordResult("文件校验失败", msg, true, "fail", reason)
         if manual then
             UIManager:show(InfoMessage:new{
                 text = _("下载的不是有效 PNG，已保留旧壁纸：") .. tostring(vinfo),
@@ -390,7 +457,7 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
         os.remove(tmp_path)
         local msg = "覆盖写入失败: " .. tostring(ren_err)
         logger.warn("ScreensaverSync:", msg)
-        self:recordResult("写入失败", msg, true)
+        self:recordResult("写入失败", msg, true, "fail", reason)
         return false, msg
     end
 
@@ -398,9 +465,11 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
     if resp_headers then
         new_etag = resp_headers["etag"] or resp_headers["ETag"] or ""
     end
+    self:reloadSettings()
     self.settings:saveSetting("etag", tostring(new_etag))
-    self:recordResult(string.format("成功 (200, %d KB)", math.floor(vinfo / 1024)), "", true)
-    logger.info("ScreensaverSync: updated", target_path, vinfo, "bytes")
+    self.settings:flush()
+    self:recordResult(string.format("成功 (200, %d KB)", math.floor(vinfo / 1024)), "", true, "success", reason)
+    logger.info("ScreensaverSync: updated", target_path, vinfo, "bytes", "trigger=", reason)
 
     if manual then
         UIManager:show(InfoMessage:new{
@@ -412,36 +481,58 @@ function ScreensaverSync:syncNow(manual, max_timeout_override)
 end
 
 function ScreensaverSync:maybeAutoSync(reason, max_timeout_override)
+    self:reloadSettings()
     if not self:getSetting("auto_sync", true) then
-        return
+        return false, "disabled"
     end
+    local now_ts = os.time()
     local interval_min = tonumber(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) or DEFAULT_INTERVAL_MIN
-    local last_ts = tonumber(self:getSetting("last_attempt_ts", 0)) or 0
-    local elapsed = os.time() - last_ts
-    if elapsed < interval_min * 60 then
-        return
+    local last_success_ts = tonumber(self:getSetting("last_success_ts", 0)) or 0
+    if last_success_ts > 0 and (now_ts - last_success_ts) < interval_min * 60 then
+        return false, "interval_not_reached"
+    end
+    local last_fail_ts = tonumber(self:getSetting("last_fail_ts", 0)) or 0
+    if last_fail_ts > 0 and (now_ts - last_fail_ts) < FAIL_COOLDOWN_SEC then
+        return false, "fail_cooldown"
     end
     logger.info("ScreensaverSync: auto sync triggered by", reason)
-    self:syncNow(false, max_timeout_override)
+    return self:syncNow(false, max_timeout_override, reason)
 end
 
 -- QuickUI / Dispatcher 快捷动作入口
 function ScreensaverSync:onScreensaverSyncNow()
-    self:syncNow(true)
+    self:syncNow(true, DEFAULT_TIMEOUT_SEC, "manual")
     return true
 end
 
 function ScreensaverSync:onNetworkConnected()
-    self:maybeAutoSync("network_connected", DEFAULT_TIMEOUT_SEC)
+    -- 延迟 2 秒触发，避免刚连上 Wi-Fi 时 DNS 未就绪
+    self:scheduleOnce("network_2s", 2, function()
+        self:maybeAutoSync("network_2s", DEFAULT_TIMEOUT_SEC)
+    end)
 end
 
 function ScreensaverSync:onResume()
-    self:maybeAutoSync("resume", DEFAULT_TIMEOUT_SEC)
+    -- 唤醒后先清理旧定时器，按 8s / 20s 阶梯延迟等待 Kindle Wi-Fi 重连
+    self:unscheduleAll()
+    self:scheduleOnce("resume_8s", 8, function()
+        local ok, reason = self:maybeAutoSync("resume_8s", DEFAULT_TIMEOUT_SEC)
+        if not ok and reason == "no_wifi" then
+            self:scheduleOnce("resume_20s", 12, function()
+                self:maybeAutoSync("resume_20s", DEFAULT_TIMEOUT_SEC)
+            end)
+        end
+    end)
+    self:schedulePollTimer()
 end
 
 function ScreensaverSync:onSuspend()
-    -- 休眠前只做短超时静默同步（≤6 秒），绝不阻塞休眠
-    self:maybeAutoSync("suspend", SUSPEND_MAX_TIMEOUT_SEC)
+    -- 休眠时不执行网络同步（不阻塞休眠），仅清理挂起回调
+    self:unscheduleAll()
+end
+
+function ScreensaverSync:onCloseWidget()
+    self:unscheduleAll()
 end
 
 function ScreensaverSync:showUrlDialog()
@@ -526,6 +617,7 @@ function ScreensaverSync:showIntervalDialog()
 end
 
 function ScreensaverSync:showStatusDialog()
+    self:reloadSettings()
     local insecure = self:getSetting("tls_insecure", false) == true
     local ca_found = self:resolveCaFile()
     local tls_desc
@@ -540,12 +632,14 @@ function ScreensaverSync:showStatusDialog()
         "目标文件：" .. self:getTargetPath(),
         "图片 URL：" .. (self:getSetting("url", DEFAULT_DASHBOARD_URL) ~= "" and self:getSetting("url", DEFAULT_DASHBOARD_URL) or "（未设置）"),
         "自动同步：" .. (self:getSetting("auto_sync", true) and "开启" or "关闭"),
-        "同步间隔：" .. tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) .. " 分钟",
+        "同步间隔：" .. tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) .. " 分钟（失败短冷却 30 秒）",
         "当前电量：" .. tostring(self:getBatteryCapacity()) .. "%（阈值 <15% 跳过）",
         "TLS 证书：" .. tls_desc,
         "ETag：" .. (self:getSetting("etag", "") ~= "" and self:getSetting("etag", "") or "（无）"),
         "上次成功：" .. tostring(self:getSetting("last_sync_str", "从未同步")),
-        "上次状态：" .. tostring(self:getSetting("last_status", "无")),
+        "上次尝试：" .. tostring(self:getSetting("last_attempt_str", "从未尝试")),
+        "上次结果：" .. tostring(self:getSetting("last_status", "无")),
+        "触发来源：" .. tostring(self:getSetting("last_trigger", "无")),
         "最近错误：" .. (self:getSetting("last_error", "") ~= "" and self:getSetting("last_error", "") or "无"),
     }, "\n")
     UIManager:show(InfoMessage:new{
@@ -561,7 +655,7 @@ function ScreensaverSync:addToMainMenu(menu_items)
             {
                 text = _("立即同步看板壁纸"),
                 callback = function()
-                    self:syncNow(true)
+                    self:syncNow(true, DEFAULT_TIMEOUT_SEC, "manual")
                 end,
             },
             {
@@ -571,7 +665,7 @@ function ScreensaverSync:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("启用自动同步（休眠前/唤醒）"),
+                text = _("启用自动同步（唤醒/联网/定时）"),
                 checked_func = function()
                     return self:getSetting("auto_sync", true)
                 end,
