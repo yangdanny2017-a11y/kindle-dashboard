@@ -33,9 +33,27 @@ local DEFAULT_DASHBOARD_URL = "https://yangdanny2017-a11y.github.io/kindle-dashb
 local DEFAULT_MIN_BATTERY = 15
 local DEFAULT_INTERVAL_MIN = 60
 local DEFAULT_TIMEOUT_SEC = 10
-local FAIL_COOLDOWN_SEC = 30
+local FAIL_COOLDOWN_SEC = 5
 local POLL_INTERVAL_SEC = 600
 local MAX_REDIRECTS = 3
+
+-- 允许绕过失败短冷却的阶梯重试触发源（仍受 last_success_ts + interval_min*60 约束）
+local BYPASS_FAIL_COOLDOWN = {
+    network_3s = true,
+    init_20s = true,
+    resume_25s = true,
+    resume_45s = true,
+}
+
+local function shouldRetryAfter(ok, reason)
+    if ok then
+        return false
+    end
+    if reason == "disabled" or reason == "interval_not_reached" or reason == "no_url" or reason == "low_battery" then
+        return false
+    end
+    return true
+end
 
 local ScreensaverSync = WidgetContainer:extend{
     name = "screensaver_sync",
@@ -54,9 +72,14 @@ function ScreensaverSync:init()
     self:registerDispatcherActions()
     self.ui.menu:registerToMainMenu(self)
 
-    -- 启动/切换实例后延迟 5 秒尝试一次，并启动亮屏保底轮询
+    -- 冷启动两段重试：第 5 秒尝试，未成功则第 20 秒兜底；并启动亮屏保底轮询
     self:scheduleOnce("init_5s", 5, function()
-        self:maybeAutoSync("init_5s", DEFAULT_TIMEOUT_SEC)
+        local ok, rsn = self:maybeAutoSync("init_5s", DEFAULT_TIMEOUT_SEC)
+        if shouldRetryAfter(ok, rsn) then
+            self:scheduleOnce("init_20s", 15, function()
+                self:maybeAutoSync("init_20s", DEFAULT_TIMEOUT_SEC)
+            end)
+        end
     end)
     self:schedulePollTimer()
 end
@@ -488,15 +511,29 @@ function ScreensaverSync:maybeAutoSync(reason, max_timeout_override)
     local now_ts = os.time()
     local interval_min = tonumber(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) or DEFAULT_INTERVAL_MIN
     local last_success_ts = tonumber(self:getSetting("last_success_ts", 0)) or 0
-    if last_success_ts > 0 and (now_ts - last_success_ts) < interval_min * 60 then
+    local elapsed = now_ts - last_success_ts
+    -- 时钟回退防御：elapsed < 0 时视为已过期并放行同步
+    if last_success_ts > 0 and elapsed >= 0 and elapsed < interval_min * 60 then
         return false, "interval_not_reached"
     end
-    local last_fail_ts = tonumber(self:getSetting("last_fail_ts", 0)) or 0
-    if last_fail_ts > 0 and (now_ts - last_fail_ts) < FAIL_COOLDOWN_SEC then
-        return false, "fail_cooldown"
+    if not BYPASS_FAIL_COOLDOWN[reason] then
+        local last_fail_ts = tonumber(self:getSetting("last_fail_ts", 0)) or 0
+        if last_fail_ts > 0 and (now_ts - last_fail_ts) >= 0 and (now_ts - last_fail_ts) < FAIL_COOLDOWN_SEC then
+            return false, "fail_cooldown"
+        end
     end
     logger.info("ScreensaverSync: auto sync triggered by", reason)
-    return self:syncNow(false, max_timeout_override, reason)
+    local ok, res = self:syncNow(false, max_timeout_override, reason)
+    if ok then
+        -- 任一次成功（200/304）立即取消所有待执行阶梯兜底回调
+        for _, k in ipairs({ "init_5s", "init_20s", "resume_10s", "resume_25s", "resume_45s" }) do
+            if self.pending_callbacks and self.pending_callbacks[k] then
+                UIManager:unschedule(self.pending_callbacks[k])
+                self.pending_callbacks[k] = nil
+            end
+        end
+    end
+    return ok, res
 end
 
 -- QuickUI / Dispatcher 快捷动作入口
@@ -506,20 +543,25 @@ function ScreensaverSync:onScreensaverSyncNow()
 end
 
 function ScreensaverSync:onNetworkConnected()
-    -- 延迟 2 秒触发，避免刚连上 Wi-Fi 时 DNS 未就绪
-    self:scheduleOnce("network_2s", 2, function()
-        self:maybeAutoSync("network_2s", DEFAULT_TIMEOUT_SEC)
+    -- 延迟 3 秒触发，避免刚连上 Wi-Fi 时 DNS 未就绪
+    self:scheduleOnce("network_3s", 3, function()
+        self:maybeAutoSync("network_3s", DEFAULT_TIMEOUT_SEC)
     end)
 end
 
 function ScreensaverSync:onResume()
-    -- 唤醒后先清理旧定时器，按 8s / 20s 阶梯延迟等待 Kindle Wi-Fi 重连
+    -- 唤醒后清理旧定时器，按 10s / 25s / 45s 三段阶梯重试等待 Wi-Fi 就绪
     self:unscheduleAll()
-    self:scheduleOnce("resume_8s", 8, function()
-        local ok, reason = self:maybeAutoSync("resume_8s", DEFAULT_TIMEOUT_SEC)
-        if not ok and reason == "no_wifi" then
-            self:scheduleOnce("resume_20s", 12, function()
-                self:maybeAutoSync("resume_20s", DEFAULT_TIMEOUT_SEC)
+    self:scheduleOnce("resume_10s", 10, function()
+        local ok1, rsn1 = self:maybeAutoSync("resume_10s", DEFAULT_TIMEOUT_SEC)
+        if shouldRetryAfter(ok1, rsn1) then
+            self:scheduleOnce("resume_25s", 15, function()
+                local ok2, rsn2 = self:maybeAutoSync("resume_25s", DEFAULT_TIMEOUT_SEC)
+                if shouldRetryAfter(ok2, rsn2) then
+                    self:scheduleOnce("resume_45s", 20, function()
+                        self:maybeAutoSync("resume_45s", DEFAULT_TIMEOUT_SEC)
+                    end)
+                end
             end)
         end
     end)
@@ -632,7 +674,7 @@ function ScreensaverSync:showStatusDialog()
         "目标文件：" .. self:getTargetPath(),
         "图片 URL：" .. (self:getSetting("url", DEFAULT_DASHBOARD_URL) ~= "" and self:getSetting("url", DEFAULT_DASHBOARD_URL) or "（未设置）"),
         "自动同步：" .. (self:getSetting("auto_sync", true) and "开启" or "关闭"),
-        "同步间隔：" .. tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) .. " 分钟（失败短冷却 30 秒）",
+        "同步间隔：" .. tostring(self:getSetting("interval_min", DEFAULT_INTERVAL_MIN)) .. " 分钟（失败短冷却 5 秒）",
         "当前电量：" .. tostring(self:getBatteryCapacity()) .. "%（阈值 <15% 跳过）",
         "TLS 证书：" .. tls_desc,
         "ETag：" .. (self:getSetting("etag", "") ~= "" and self:getSetting("etag", "") or "（无）"),

@@ -46,12 +46,23 @@ modules:
         okx_swap_inst: "SOL-USDT-SWAP"
     show_fear_greed: true
     show_funding_rate: true
-    show_ma200_rv14: true
+    show_ma200_rv30: true
     show_breadth: true
+    show_position: true
+    show_dvol: true
+    show_oi: true
+    show_stablecoins: true
+    show_eth_btc: true
     funding_extreme_high_pct: 30.0
     funding_extreme_low_pct: -15.0
+    dvol_extreme_low: 35.0
+    dvol_extreme_high: 75.0
+    oi_extreme_pct: 6.0
+    breadth_extreme_low: 2
+    breadth_extreme_high: 8
     ma_long_days: 200
-    rv_days: 14
+    rv_days: 30
+    range_days: 30
     breadth_ma_days: 30
     breadth_coins:
       - "BTC-USDT"
@@ -65,9 +76,9 @@ modules:
       - "LINK-USDT"
       - "DOT-USDT"
 
-  # 3. 中下区：每日 AI / 科技 3 条速览（免 Key 直出；配置 OPENAI_API_KEY/GEMINI_API_KEY 可自动浓缩中文）
+  # 3. E 区（AI · 科技速览）已停用，释放纵向空间给 B 区扩容
   news:
-    enabled: true
+    enabled: false
     title: "AI · 科技速览"
     max_items: 3
     max_summary_chars: 26

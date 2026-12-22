@@ -115,11 +115,37 @@ class MarketSentiment:
     funding_rates: Dict[str, Optional[float]] = field(default_factory=dict)
     funding_ok: bool = False
     btc_ma200_dev_pct: Optional[float] = None
-    btc_rv14_pct: Optional[float] = None
+    btc_rv30_pct: Optional[float] = None
     trend_ok: bool = False
+    # 位置感：BTC 30D 区间 + 52W 高点回撤
+    btc_30d_low: Optional[float] = None
+    btc_30d_high: Optional[float] = None
+    btc_30d_pos: Optional[float] = None  # 0.0 ~ 1.0
+    btc_52w_high: Optional[float] = None
+    btc_52w_dd_pct: Optional[float] = None
+    position_ok: bool = False
+    # Deribit DVOL + VRP
+    dvol: Optional[float] = None
+    vrp: Optional[float] = None
+    dvol_ok: bool = False
+    # OKX BTC 币本位 OI 24h%
+    oi_usd: Optional[float] = None
+    oi_coin_24h_pct: Optional[float] = None
+    oi_ok: bool = False
+    # DefiLlama 稳定币总市值 7D%
+    stable_usd: Optional[float] = None
+    stable_7d_pct: Optional[float] = None
+    stable_ok: bool = False
+    # OKX ETH/BTC 汇率 + 7D%
+    eth_btc: Optional[float] = None
+    eth_btc_7d_pct: Optional[float] = None
+    eth_btc_ok: bool = False
+    # Top 10 广度与 24h 领涨/领跌
     breadth_above: Optional[int] = None
     breadth_total: Optional[int] = None
     breadth_ok: bool = False
+    top_gainers: List[Tuple[str, float]] = field(default_factory=list)
+    top_losers: List[Tuple[str, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -529,21 +555,52 @@ def _fetch_okx_daily_closes(inst_id: str, limit: int, timeout: int) -> List[floa
     return [float(x[4]) for x in reversed(rows) if isinstance(x, list) and len(x) > 4]
 
 
-def fetch_sentiment(cfg: Dict[str, Any], timeout: int, offline: bool) -> MarketSentiment:
+def fetch_sentiment(cfg: Dict[str, Any], timeout: int, offline: bool, coins: Optional[List[CoinData]] = None) -> MarketSentiment:
     if offline:
         return MarketSentiment(
             fng_value=68, fng_label="贪婪", fng_ok=True,
             funding_rates={"BTC": 0.00010, "ETH": 0.00008, "SOL": 0.00032},
             funding_ok=True,
             btc_ma200_dev_pct=-6.2,
-            btc_rv14_pct=48.0,
+            btc_rv30_pct=48.0,
             trend_ok=True,
-            breadth_above=3,
+            btc_30d_low=78200.0,
+            btc_30d_high=92400.0,
+            btc_30d_pos=0.79,
+            btc_52w_high=104200.0,
+            btc_52w_dd_pct=-14.2,
+            position_ok=True,
+            dvol=78.4,
+            vrp=30.4,
+            dvol_ok=True,
+            oi_usd=2.16e9,
+            oi_coin_24h_pct=6.8,
+            oi_ok=True,
+            stable_usd=278.9e9,
+            stable_7d_pct=1.4,
+            stable_ok=True,
+            eth_btc=0.03234,
+            eth_btc_7d_pct=5.2,
+            eth_btc_ok=True,
+            breadth_above=2,
             breadth_total=10,
             breadth_ok=True,
+            top_gainers=[("SOL", 4.76), ("BTC", 2.41)],
+            top_losers=[("ADA", -2.35), ("DOT", -1.84)],
         )
 
     sent = MarketSentiment()
+
+    # 提取 BTC 滚动 24h 涨跌幅（严格使用 OKX Ticker open24h 算出的 change_24h）
+    btc_price_now: Optional[float] = None
+    btc_price_24h_ratio: Optional[float] = None
+    if coins:
+        for c in coins:
+            if c.symbol == "BTC" and c.ok:
+                btc_price_now = c.price
+                if c.change_24h is not None:
+                    btc_price_24h_ratio = c.change_24h / 100.0
+                break
 
     # 1. 恐慌贪婪指数（Alternative.me）
     if cfg.get("show_fear_greed", True):
@@ -580,12 +637,14 @@ def fetch_sentiment(cfg: Dict[str, Any], timeout: int, offline: bool) -> MarketS
                 sent.funding_rates[sym] = None
         sent.funding_ok = ok_count > 0
 
-    # 3. BTC 200 日均线偏离度 + 14 日已实现波动率（RV14）
-    if cfg.get("show_ma200_rv14", True):
+    # 3. BTC 日线一次拉取（bar=1D&limit=210）：MA200 偏离度 + 统一 RV30 + 30D 区间
+    if cfg.get("show_ma200_rv30", True) or cfg.get("show_position", True):
         ma_days = int(cfg.get("ma_long_days", 200))
-        rv_days = int(cfg.get("rv_days", 14))
+        rv_days = int(cfg.get("rv_days", 30))
+        range_days = int(cfg.get("range_days", 30))
         try:
-            closes = _fetch_okx_daily_closes("BTC-USDT", max(ma_days, rv_days + 1), timeout)
+            closes = _fetch_okx_daily_closes("BTC-USDT", max(ma_days + 10, rv_days + 2, 210), timeout)
+            cur_p = btc_price_now if btc_price_now is not None else (closes[-1] if closes else None)
             if len(closes) >= ma_days:
                 ma200 = sum(closes[-ma_days:]) / float(ma_days)
                 if ma200 > 0:
@@ -596,31 +655,169 @@ def fetch_sentiment(cfg: Dict[str, Any], timeout: int, offline: bool) -> MarketS
                 if len(rets) >= 2:
                     mean_r = sum(rets) / float(len(rets))
                     var = sum((r - mean_r) ** 2 for r in rets) / float(len(rets) - 1)
-                    sent.btc_rv14_pct = math.sqrt(var) * math.sqrt(365.0) * 100.0
-            sent.trend_ok = (sent.btc_ma200_dev_pct is not None) or (sent.btc_rv14_pct is not None)
-        except Exception as exc:
-            print(f"[trend] BTC MA200/RV14 计算失败: {exc}")
+                    sent.btc_rv30_pct = math.sqrt(var) * math.sqrt(365.0) * 100.0
+            sent.trend_ok = (sent.btc_ma200_dev_pct is not None) or (sent.btc_rv30_pct is not None)
 
-    # 4. Top 10 主流币广度（收盘价站上 MA30 占比）
+            if cfg.get("show_position", True) and len(closes) >= range_days and cur_p is not None:
+                win = closes[-range_days:] + [cur_p]
+                lo_30, hi_30 = min(win), max(win)
+                sent.btc_30d_low = lo_30
+                sent.btc_30d_high = hi_30
+                if hi_30 > lo_30:
+                    sent.btc_30d_pos = max(0.0, min(1.0, (cur_p - lo_30) / (hi_30 - lo_30)))
+                else:
+                    sent.btc_30d_pos = 0.5
+        except Exception as exc:
+            print(f"[trend] BTC MA200/RV30/30D 计算失败: {exc}")
+
+    # 3b. BTC 52W 高点回撤（OKX bar=1W&limit=53）
+    if cfg.get("show_position", True):
+        try:
+            w_resp = http_get(
+                "https://www.okx.com/api/v5/market/candles",
+                timeout=timeout,
+                params={"instId": "BTC-USDT", "bar": "1W", "limit": "53"},
+            ).json()
+            w_rows = w_resp.get("data") or []
+            if w_rows:
+                high_52w = max(float(x[2]) for x in w_rows[:52] if isinstance(x, list) and len(x) > 2)
+                cur_p = btc_price_now if btc_price_now is not None else float(w_rows[0][4])
+                if high_52w > 0:
+                    sent.btc_52w_high = high_52w
+                    sent.btc_52w_dd_pct = (cur_p - high_52w) / high_52w * 100.0
+                    sent.position_ok = (sent.btc_30d_pos is not None) or (sent.btc_52w_dd_pct is not None)
+            print(f"[position] 52W high={sent.btc_52w_high} dd={sent.btc_52w_dd_pct} 30D_pos={sent.btc_30d_pos}")
+        except Exception as exc:
+            print(f"[position] OKX 52W 抓取失败: {exc}")
+
+    # 4. Deribit v2 BTC DVOL + VRP (DVOL - RV30)
+    if cfg.get("show_dvol", True):
+        try:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            start_ms = now_ms - 6 * 3600 * 1000
+            d_resp = http_get(
+                "https://www.deribit.com/api/v2/public/get_volatility_index_data",
+                timeout=min(timeout, 10),
+                params={
+                    "currency": "BTC",
+                    "resolution": "3600",
+                    "start_timestamp": start_ms,
+                    "end_timestamp": now_ms,
+                },
+            ).json()
+            d_rows = (d_resp.get("result") or {}).get("data") or []
+            if d_rows:
+                dvol_val = float(d_rows[-1][4])
+                sent.dvol = dvol_val
+                if sent.btc_rv30_pct is not None:
+                    sent.vrp = dvol_val - sent.btc_rv30_pct
+                sent.dvol_ok = True
+                print(f"[dvol] Deribit BTC DVOL={dvol_val:.2f} VRP={sent.vrp}")
+        except Exception as exc:
+            print(f"[dvol] Deribit 抓取失败: {exc}")
+
+    # 5. OKX v5 BTC 币本位 OI 24h%（price_24h 严格使用 OKX Ticker open24h）
+    if cfg.get("show_oi", True):
+        try:
+            o_resp = http_get(
+                "https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume",
+                timeout=min(timeout, 10),
+                params={"ccy": "BTC", "period": "1H"},
+            ).json()
+            o_rows = o_resp.get("data") or []
+            if len(o_rows) >= 25:
+                oi_now = float(o_rows[0][1])
+                oi_24h_ago = float(o_rows[24][1])
+                sent.oi_usd = oi_now
+                if oi_24h_ago > 0 and btc_price_24h_ratio is not None and (1.0 + btc_price_24h_ratio) > 0:
+                    oi_usd_ratio = (oi_now - oi_24h_ago) / oi_24h_ago
+                    sent.oi_coin_24h_pct = ((1.0 + oi_usd_ratio) / (1.0 + btc_price_24h_ratio) - 1.0) * 100.0
+                    sent.oi_ok = True
+                    print(f"[oi] OKX BTC OI_USD={oi_now:.0f} coin_24h%={sent.oi_coin_24h_pct:.2f}%")
+                else:
+                    print(f"[oi] OKX BTC OI_USD={oi_now:.0f} 缺少 rolling open24h 价格基准")
+        except Exception as exc:
+            print(f"[oi] OKX OI 抓取失败: {exc}")
+
+    # 6. DefiLlama 全网稳定币总市值 7D%（超时 12s，跳过未完结当日，|7D%|>30% 降级）
+    if cfg.get("show_stablecoins", True):
+        try:
+            s_resp = http_get("https://stablecoins.llama.fi/stablecoincharts/all", timeout=12).json()
+            valid = []
+            for row in s_resp:
+                val = (row.get("totalCirculatingUSD") or {}).get("peggedUSD")
+                dt = row.get("date")
+                if val is not None and dt is not None:
+                    fval = float(val)
+                    if fval > 0:
+                        valid.append((int(dt), fval))
+            if len(valid) >= 9:
+                today_utc = int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+                latest_idx = -2 if valid[-1][0] >= today_utc else -1
+                cur_ts, cur_val = valid[latest_idx]
+                prev_ts, prev_val = valid[latest_idx - 7]
+                pct_7d = (cur_val - prev_val) / prev_val * 100.0
+                if abs(pct_7d) <= 30.0:
+                    sent.stable_usd = cur_val
+                    sent.stable_7d_pct = pct_7d
+                    sent.stable_ok = True
+                    print(f"[stablecoins] DefiLlama USD={cur_val:.0f} 7D%={pct_7d:.2f}% ts={cur_ts}")
+                else:
+                    print(f"[stablecoins] 触发防呆 |7D%|={abs(pct_7d):.2f}% > 30%，降级 --")
+        except Exception as exc:
+            print(f"[stablecoins] DefiLlama 抓取失败: {exc}")
+
+    # 7. OKX ETH/BTC 汇率与 7D%
+    if cfg.get("show_eth_btc", True):
+        try:
+            eb_resp = http_get(
+                "https://www.okx.com/api/v5/market/candles",
+                timeout=min(timeout, 10),
+                params={"instId": "ETH-BTC", "bar": "1D", "limit": "10"},
+            ).json()
+            eb_rows = eb_resp.get("data") or []
+            if eb_rows:
+                cur_eb = float(eb_rows[0][4])
+                sent.eth_btc = cur_eb
+                if len(eb_rows) >= 8:
+                    prev_eb = float(eb_rows[7][4])
+                    if prev_eb > 0:
+                        sent.eth_btc_7d_pct = (cur_eb - prev_eb) / prev_eb * 100.0
+                sent.eth_btc_ok = True
+                print(f"[eth_btc] OKX ETH/BTC={cur_eb:.5f} 7D%={sent.eth_btc_7d_pct}")
+        except Exception as exc:
+            print(f"[eth_btc] OKX ETH-BTC 抓取失败: {exc}")
+
+    # 8. Top 10 主流币广度（MA30）+ 24h 领涨/领跌 Top 2（零新增行情接口）
     if cfg.get("show_breadth", True):
         b_coins = cfg.get("breadth_coins") or []
         b_days = int(cfg.get("breadth_ma_days", 30))
         above = 0
         total = 0
+        movers: List[Tuple[str, float]] = []
         for inst in b_coins:
+            inst_s = str(inst)
+            sym = inst_s.split("-")[0]
             try:
-                closes = _fetch_okx_daily_closes(str(inst), b_days, timeout)
+                closes = _fetch_okx_daily_closes(inst_s, b_days, timeout)
                 if len(closes) >= b_days:
                     ma_val = sum(closes[-b_days:]) / float(b_days)
                     total += 1
                     if closes[-1] > ma_val:
                         above += 1
+                if len(closes) >= 2 and closes[-2] > 0:
+                    chg_24 = (closes[-1] - closes[-2]) / closes[-2] * 100.0
+                    movers.append((sym, chg_24))
             except Exception as exc:
-                print(f"[breadth] {inst} 拉取失败: {exc}")
+                print(f"[breadth] {inst_s} 拉取失败: {exc}")
         if total > 0:
             sent.breadth_above = above
             sent.breadth_total = total
             sent.breadth_ok = True
+        if movers:
+            movers_sorted = sorted(movers, key=lambda x: x[1], reverse=True)
+            sent.top_gainers = movers_sorted[:2]
+            sent.top_losers = list(reversed(movers_sorted[-2:]))
 
     return sent
 
@@ -962,23 +1159,30 @@ def render_dashboard(
     sentiment: Optional[MarketSentiment] = None
     if c_cfg.get("enabled", True):
         coins = fetch_crypto(c_cfg, timeout, offline)
-        sentiment = fetch_sentiment(c_cfg, timeout, offline)
-        health.append("行情✓" if any(c.ok for c in coins) else "行情!")
+        sentiment = fetch_sentiment(c_cfg, timeout, offline, coins=coins)
+        health.append("行情✓" if any(c.ok for c in coins) else "行情×")
         if c_cfg.get("show_fear_greed", True):
-            health.append("情绪✓" if sentiment.fng_ok else "情绪!")
+            health.append("情绪✓" if sentiment.fng_ok else "情绪×")
         if c_cfg.get("show_funding_rate", True):
-            health.append("费率✓" if sentiment.funding_ok else "费率!")
-        if c_cfg.get("show_ma200_rv14", True):
-            health.append("趋势✓" if sentiment.trend_ok else "趋势!")
+            health.append("费率✓" if sentiment.funding_ok else "费率×")
+        if c_cfg.get("show_ma200_rv30", True):
+            health.append("趋势✓" if sentiment.trend_ok else "趋势×")
         if c_cfg.get("show_breadth", True):
-            health.append("广度✓" if sentiment.breadth_ok else "广度!")
+            health.append("广度✓" if sentiment.breadth_ok else "广度×")
+        if c_cfg.get("show_dvol", True):
+            health.append("DVOL✓" if sentiment.dvol_ok else "DVOL×")
+        if c_cfg.get("show_oi", True):
+            health.append("OI✓" if sentiment.oi_ok else "OI×")
+        if c_cfg.get("show_stablecoins", True):
+            health.append("稳币✓" if sentiment.stable_ok else "稳币×")
+        if c_cfg.get("show_eth_btc", True):
+            health.append("汇率✓" if sentiment.eth_btc_ok else "汇率×")
 
     n_cfg = modules.get("news", {})
     news_items: List[NewsItem] = []
-    news_ok = False
-    if n_cfg.get("enabled", True):
+    if n_cfg.get("enabled", False):
         news_items, news_ok = fetch_news(n_cfg, timeout, offline)
-        health.append("资讯✓" if news_ok else "资讯!")
+        health.append("资讯✓" if news_ok else "资讯×")
 
     q_cfg = modules.get("quote", {})
     quote = fetch_quote(q_cfg, seed=seed) if q_cfg.get("enabled", True) else None
@@ -1045,17 +1249,17 @@ def render_dashboard(
     draw.line((margin, y_cursor, width - margin, y_cursor), fill=BLACK, width=3)
 
     # ------------------------------------------------------------------
-    # 2. 中上区（278 ~ 738px，约 32%）— OKX 核心行情 + 2行市场温度计
+    # 2. 中间大区 B（278 ~ 1138px，删除 E 区扩容）— 全景加密市场看板
     # ------------------------------------------------------------------
     sec_y = y_cursor + 18
     draw.text((margin, sec_y), "加密核心行情", font=fonts.get(28, bold=True), fill=BLACK)
     vs_currency = str(c_cfg.get("vs_currency", "usd")).upper()
-    sub_hint = f"{vs_currency} · OKX 公开行情 · 7日走势"
+    sub_hint = f"{vs_currency} · OKX / Deribit / DefiLlama"
     sh_w, _ = measure_text(draw, sub_hint, fonts.get(18, bold=False))
     draw.text((width - margin - sh_w, sec_y + 8), sub_hint, font=fonts.get(18, bold=False), fill=GRAY_TEXT)
 
     row_y = sec_y + 48
-    row_h = 74
+    row_h = 76
     for idx, coin in enumerate(coins[:3]):
         # 左侧币种
         draw.text((margin, row_y + 2), coin.symbol, font=fonts.get(34, bold=True), fill=BLACK)
@@ -1101,20 +1305,25 @@ def render_dashboard(
             draw.line((margin, row_y + 2, width - margin, row_y + 2), fill=BORDER_SUBTLE, width=2)
             row_y += 10
 
-    # 紧凑 2 行市场温度计面板（年化资金费率极端反白 + 恐慌贪婪 + BTC MA200/RV14 + Top10 广度）
-    bar_y0 = 606
-    bar_y1 = 716
+    # ------------------------------------------------------------------
+    # B-1 市场温度计 2 行面板（哨兵① 资金费率年化 + 统一 RV30 + 哨兵④ Top10 广度）
+    # ------------------------------------------------------------------
+    bar_y0 = 612
+    bar_y1 = 722
     draw.rounded_rectangle((margin, bar_y0, width - margin, bar_y1), radius=8, fill=BG_SOFT, outline=BLACK, width=2)
     draw.line((margin + 18, bar_y0 + 55, width - margin - 18, bar_y0 + 55), fill=BORDER_SUBTLE, width=2)
 
     if sentiment is not None:
         ext_hi = float(c_cfg.get("funding_extreme_high_pct", 30.0))
         ext_lo = float(c_cfg.get("funding_extreme_low_pct", -15.0))
+        dvol_lo = float(c_cfg.get("dvol_extreme_low", 35.0))
+        dvol_hi = float(c_cfg.get("dvol_extreme_high", 75.0))
+        oi_ext = float(c_cfg.get("oi_extreme_pct", 6.0))
+        br_lo = int(c_cfg.get("breadth_extreme_low", 2))
+        br_hi = int(c_cfg.get("breadth_extreme_high", 8))
 
-        # 第 1 行：BTC/ETH/SOL 永续资金费率年化（极端 >+30% 或 <-15% 黑底白字反白高亮）
-        f_r1_lbl = fonts.get(20, bold=True)
-        draw.text((margin + 20, bar_y0 + 16), "资金费率年化（8h×3×365）", font=f_r1_lbl, fill=DARK_GRAY)
-
+        # 第 1 行：BTC/ETH/SOL 永续资金费率年化（哨兵①：>+30% 或 <-15% 黑底白字）
+        draw.text((margin + 20, bar_y0 + 16), "资金费率年化（8h×3×365）", font=fonts.get(20, bold=True), fill=DARK_GRAY)
         fx = margin + 336
         f_pill = fonts.get(21, bold=True)
         for sym in [str(c.get("symbol", "")) for c in (c_cfg.get("coins") or [])[:3]]:
@@ -1141,7 +1350,7 @@ def render_dashboard(
                 draw.text((tx_p, ty_p), ann_txt, font=f_pill, fill=BLACK)
             fx = px1 + 18
 
-        # 第 2 行：恐慌贪婪 | BTC vs MA200 & RV14 | Top 10 广度
+        # 第 2 行：恐慌贪婪 | BTC vs MA200 & RV30 | Top 10 广度（哨兵④：<=2/10 或 >=8/10 黑底白字）
         r2_y = bar_y0 + 70
         f_r2 = fonts.get(21, bold=True)
         fng_txt = f"恐慌贪婪 {sentiment.fng_value if sentiment.fng_value is not None else '--'} · {sentiment.fng_label}"
@@ -1150,67 +1359,143 @@ def render_dashboard(
         draw.line((margin + 258, bar_y0 + 66, margin + 258, bar_y1 - 10), fill=BLACK, width=2)
 
         ma_str = f"{'+' if sentiment.btc_ma200_dev_pct >= 0 else ''}{sentiment.btc_ma200_dev_pct:.1f}%" if sentiment.btc_ma200_dev_pct is not None else "--"
-        rv_str = f"{sentiment.btc_rv14_pct:.0f}%" if sentiment.btc_rv14_pct is not None else "--"
-        trend_txt = f"BTC vs MA200: {ma_str}  ·  RV14: {rv_str}"
+        rv_str = f"{sentiment.btc_rv30_pct:.0f}%" if sentiment.btc_rv30_pct is not None else "--"
+        trend_txt = f"BTC vs MA200: {ma_str}  ·  RV30: {rv_str}"
         draw.text((margin + 280, r2_y), trend_txt, font=f_r2, fill=BLACK)
 
-        draw.line((margin + 748, bar_y0 + 66, margin + 748, bar_y1 - 10), fill=BLACK, width=2)
+        draw.line((margin + 738, bar_y0 + 66, margin + 738, bar_y1 - 10), fill=BLACK, width=2)
 
         if sentiment.breadth_above is not None and sentiment.breadth_total is not None:
             br_txt = f"广度 {sentiment.breadth_above}/{sentiment.breadth_total} (MA30)"
+            is_br_ext = (sentiment.breadth_above <= br_lo) or (sentiment.breadth_above >= br_hi)
         else:
             br_txt = "广度 --/10"
-        brw, _ = measure_text(draw, br_txt, f_r2)
-        draw.text((width - margin - 20 - brw, r2_y), br_txt, font=f_r2, fill=BLACK)
+            is_br_ext = False
 
-    # 中间分隔线
-    y_cursor = 738
-    draw.line((margin, y_cursor, width - margin, y_cursor), fill=BLACK, width=3)
-
-    # ------------------------------------------------------------------
-    # 3. 中下区（738 ~ 1134px，约 27%）— 每日 AI / 科技 3 条速览
-    # ------------------------------------------------------------------
-    sec_y = y_cursor + 20
-    news_title = str(n_cfg.get("title", "AI · 科技速览"))
-    draw.text((margin, sec_y), news_title, font=fonts.get(28, bold=True), fill=BLACK)
-    top_tag = "TOP 3 · RSS"
-    ttw, _ = measure_text(draw, top_tag, fonts.get(19, bold=False))
-    draw.text((width - margin - ttw, sec_y + 7), top_tag, font=fonts.get(19, bold=False), fill=GRAY_TEXT)
-
-    ny = sec_y + 56
-    f_num = fonts.get(24, bold=True)
-    f_src = fonts.get(20, bold=True)
-    f_nt = fonts.get(26, bold=False)
-
-    for idx, item in enumerate(news_items[:3]):
-        # 黑色序号方块
-        num_str = f"{idx + 1:02d}"
-        draw.rounded_rectangle((margin, ny + 4, margin + 48, ny + 44), radius=6, fill=BLACK)
-        bb = draw.textbbox((0, 0), num_str, font=f_num)
-        nw, nh = int(bb[2] - bb[0]), int(bb[3] - bb[1])
-        draw.text((margin + (48 - nw) // 2 - bb[0], ny + 4 + (40 - nh) // 2 - bb[1]), num_str, font=f_num, fill=WHITE)
-
-        tx = margin + 68
-        avail_w = cw - 68
-        src_tag = f"[{item.source}]"
-        draw.text((tx, ny + 2), src_tag, font=f_src, fill=GRAY_TEXT)
-        stw, _ = measure_text(draw, src_tag + " ", f_src)
-
-        if measure_text(draw, item.title, f_nt)[0] <= avail_w - stw:
-            draw.text((tx + stw, ny - 1), item.title, font=f_nt, fill=BLACK)
-            block_h = 84
+        bb = draw.textbbox((0, 0), br_txt, font=f_r2)
+        bw, bh = int(bb[2] - bb[0]), int(bb[3] - bb[1])
+        bx1 = width - margin - 18
+        bx0 = bx1 - bw - 22
+        by0 = bar_y0 + 66
+        by1 = bar_y1 - 10
+        tx_br = bx0 + 11 - bb[0]
+        ty_br = by0 + ((by1 - by0) - bh) // 2 - bb[1]
+        if is_br_ext:
+            draw.rounded_rectangle((bx0, by0, bx1, by1), radius=6, fill=BLACK)
+            draw.text((tx_br, ty_br), br_txt, font=f_r2, fill=WHITE)
         else:
-            full_lines = wrap_text(draw, item.title, f_nt, avail_w, max_lines=2)
-            for li, ln in enumerate(full_lines):
-                draw.text((tx, ny + 28 + li * 34), ln, font=f_nt, fill=BLACK)
-            block_h = 104
+            draw.text((bx1 - bw, r2_y), br_txt, font=f_r2, fill=BLACK)
 
-        ny += block_h
-        if idx < min(len(news_items), 3) - 1:
-            draw.line((tx, ny - 10, width - margin, ny - 10), fill=BORDER_SUBTLE, width=2)
-            ny += 10
+    # ------------------------------------------------------------------
+    # B-2 位置感进度条（742 ~ 844px，~102px）— 不反白
+    # ------------------------------------------------------------------
+    pos_y0, pos_y1 = 740, 842
+    draw.rounded_rectangle((margin, pos_y0, width - margin, pos_y1), radius=8, fill=WHITE, outline=BLACK, width=2)
+    if sentiment is not None:
+        pos_pct_str = f"{round(sentiment.btc_30d_pos * 100)}%" if sentiment.btc_30d_pos is not None else "--"
+        dd_str = f"{sentiment.btc_52w_dd_pct:.1f}%" if sentiment.btc_52w_dd_pct is not None else "--"
+        draw.text((margin + 20, pos_y0 + 12), f"BTC 30D 区间位置  ·  分位 {pos_pct_str}", font=fonts.get(21, bold=True), fill=BLACK)
+        dd_lbl = f"52W DD  {dd_str}"
+        dd_w, _ = measure_text(draw, dd_lbl, fonts.get(22, bold=True))
+        draw.text((width - margin - 20 - dd_w, pos_y0 + 11), dd_lbl, font=fonts.get(22, bold=True), fill=BLACK)
 
-    # 下部分隔线
+        # 1px 细框 + 实心黑块标出分位
+        pb_x0, pb_y0, pb_x1, pb_y1 = margin + 20, pos_y0 + 48, width - margin - 20, pos_y0 + 68
+        draw.rectangle((pb_x0, pb_y0, pb_x1, pb_y1), fill=WHITE, outline=BLACK, width=1)
+        if sentiment.btc_30d_pos is not None:
+            fill_w = max(6, int(sentiment.btc_30d_pos * (pb_x1 - pb_x0)))
+            draw.rectangle((pb_x0, pb_y0, pb_x0 + fill_w, pb_y1), fill=BLACK)
+
+        lo_lbl = f"30D 低 {format_price(sentiment.btc_30d_low, vs_currency)}"
+        hi_lbl = f"30D 高 {format_price(sentiment.btc_30d_high, vs_currency)}"
+        w52_lbl = f"52W 高 {format_price(sentiment.btc_52w_high, vs_currency)}"
+        f_sub = fonts.get(17, bold=False)
+        draw.text((pb_x0, pos_y0 + 74), lo_lbl, font=f_sub, fill=GRAY_TEXT)
+        hi_w, _ = measure_text(draw, hi_lbl, f_sub)
+        draw.text((pb_x0 + (pb_x1 - pb_x0 - hi_w) // 2, pos_y0 + 74), hi_lbl, font=f_sub, fill=GRAY_TEXT)
+        w52_w, _ = measure_text(draw, w52_lbl, f_sub)
+        draw.text((pb_x1 - w52_w, pos_y0 + 74), w52_lbl, font=f_sub, fill=GRAY_TEXT)
+
+    # ------------------------------------------------------------------
+    # B-3 衍生品与流动性 3 联卡（860 ~ 988px，~128px）
+    # ------------------------------------------------------------------
+    card_y0, card_y1 = 860, 988
+    gap = 20
+    card_w = (cw - gap * 2) // 3  # 312px
+    f_ctitle = fonts.get(19, bold=True)
+    f_cval = fonts.get(38, bold=True)
+    f_csub = fonts.get(18, bold=False)
+
+    def draw_metric_card(idx: int, title: str, val_str: str, sub_str: str, inverted: bool) -> None:
+        cx0 = margin + idx * (card_w + gap)
+        cx1 = cx0 + card_w
+        bg = BLACK if inverted else WHITE
+        fg_t = BG_SOFT if inverted else GRAY_TEXT
+        fg_v = WHITE if inverted else BLACK
+        fg_s = BG_SOFT if inverted else DARK_GRAY
+        draw.rounded_rectangle((cx0, card_y0, cx1, card_y1), radius=8, fill=bg, outline=BLACK, width=2)
+        tw, _ = measure_text(draw, title, f_ctitle)
+        draw.text((cx0 + (card_w - tw) // 2, card_y0 + 12), title, font=f_ctitle, fill=fg_t)
+        vw, _ = measure_text(draw, val_str, f_cval)
+        draw.text((cx0 + (card_w - vw) // 2, card_y0 + 42), val_str, font=f_cval, fill=fg_v)
+        sw, _ = measure_text(draw, sub_str, f_csub)
+        draw.text((cx0 + (card_w - sw) // 2, card_y0 + 94), sub_str, font=f_csub, fill=fg_s)
+
+    if sentiment is not None:
+        # 左卡：Deribit BTC DVOL + VRP（哨兵②：<35 或 >75 反白）
+        if sentiment.dvol is not None:
+            dvol_str = f"{sentiment.dvol:.1f}"
+            dvol_inv = (sentiment.dvol < dvol_lo) or (sentiment.dvol > dvol_hi)
+        else:
+            dvol_str = "--"
+            dvol_inv = False
+        vrp_str = f"VRP (DVOL-RV30): {'+' if sentiment.vrp >= 0 else ''}{sentiment.vrp:.1f}" if sentiment.vrp is not None else "VRP: --"
+        draw_metric_card(0, "Deribit BTC DVOL", dvol_str, vrp_str, dvol_inv)
+
+        # 中卡：BTC 币本位 OI 24h%（哨兵③：>=+6% 或 <=-6% 反白）
+        if sentiment.oi_coin_24h_pct is not None:
+            oi_str = f"{'+' if sentiment.oi_coin_24h_pct >= 0 else ''}{sentiment.oi_coin_24h_pct:.1f}%"
+            oi_inv = (sentiment.oi_coin_24h_pct >= oi_ext) or (sentiment.oi_coin_24h_pct <= -oi_ext)
+        else:
+            oi_str = "--"
+            oi_inv = False
+        oi_usd_str = f"OKX OI ${sentiment.oi_usd / 1e9:.2f}B" if sentiment.oi_usd is not None else "OKX OI --"
+        draw_metric_card(1, "BTC 币本位 OI 24h", oi_str, oi_usd_str, oi_inv)
+
+        # 右卡：稳定币总市值 7D%（不反白）
+        if sentiment.stable_7d_pct is not None:
+            st_str = f"{'+' if sentiment.stable_7d_pct >= 0 else ''}{sentiment.stable_7d_pct:.2f}%"
+        else:
+            st_str = "--"
+        st_usd_str = f"总市值 ${sentiment.stable_usd / 1e9:.1f}B" if sentiment.stable_usd is not None else "DefiLlama --"
+        draw_metric_card(2, "全网稳定币 7D", st_str, st_usd_str, False)
+
+    # ------------------------------------------------------------------
+    # B-4 截面轮动条（1006 ~ 1122px，~116px）— 不反白
+    # ------------------------------------------------------------------
+    rot_y0, rot_y1 = 1006, 1122
+    draw.rounded_rectangle((margin, rot_y0, width - margin, rot_y1), radius=8, fill=BG_SOFT, outline=BLACK, width=2)
+    draw.line((margin + 18, rot_y0 + 56, width - margin - 18, rot_y0 + 56), fill=BORDER_SUBTLE, width=2)
+
+    if sentiment is not None:
+        eb_val = f"{sentiment.eth_btc:.5f}" if sentiment.eth_btc is not None else "--"
+        eb_chg = f"  (7D {'+' if sentiment.eth_btc_7d_pct >= 0 else ''}{sentiment.eth_btc_7d_pct:.2f}%)" if sentiment.eth_btc_7d_pct is not None else ""
+        draw.text((margin + 22, rot_y0 + 16), f"ETH/BTC  {eb_val}{eb_chg}", font=fonts.get(23, bold=True), fill=BLACK)
+
+        rot_hint = "Top 10 主流币轮动（24h）"
+        rh_w, _ = measure_text(draw, rot_hint, fonts.get(18, bold=False))
+        draw.text((width - margin - 22 - rh_w, rot_y0 + 19), rot_hint, font=fonts.get(18, bold=False), fill=GRAY_TEXT)
+
+        def fmt_movers(items: List[Tuple[str, float]]) -> str:
+            if not items:
+                return "--"
+            return "   ".join(f"{sym} {'+' if chg >= 0 else ''}{chg:.2f}%" for sym, chg in items)
+
+        draw.text((margin + 22, rot_y0 + 72), f"领涨  {fmt_movers(sentiment.top_gainers)}", font=fonts.get(22, bold=True), fill=BLACK)
+        draw.line((width // 2, rot_y0 + 68, width // 2, rot_y1 - 12), fill=BLACK, width=2)
+        draw.text((width // 2 + 24, rot_y0 + 72), f"领跌  {fmt_movers(sentiment.top_losers)}", font=fonts.get(22, bold=True), fill=BLACK)
+
+    # 下部分隔线（直接接 H 区书摘卡片）
     y_cursor = 1138
     draw.line((margin, y_cursor, width - margin, y_cursor), fill=BLACK, width=3)
 
@@ -1241,15 +1526,15 @@ def render_dashboard(
     # ------------------------------------------------------------------
     foot_y = 1386
     draw.line((margin, foot_y, width - margin, foot_y), fill=BLACK, width=2)
-    f_foot = fonts.get(20, bold=False)
-    ts_str = f"更新于 {now.strftime('%Y-%m-%d %H:%M')} CST"
+    f_foot = fonts.get(18, bold=False)
+    ts_str = f"更新 {now.strftime('%Y-%m-%d %H:%M')} CST"
     if offline:
-        ts_str += "（离线预览）"
-    draw.text((margin, foot_y + 18), ts_str, font=f_foot, fill=GRAY_TEXT)
+        ts_str += "（离线）"
+    draw.text((margin, foot_y + 19), ts_str, font=f_foot, fill=GRAY_TEXT)
 
-    health_str = "  ".join(health)
+    health_str = " ".join(health)
     hw, _ = measure_text(draw, health_str, f_foot)
-    draw.text((width - margin - hw, foot_y + 18), health_str, font=f_foot, fill=GRAY_TEXT)
+    draw.text((width - margin - hw, foot_y + 19), health_str, font=f_foot, fill=GRAY_TEXT)
 
     # 原子写入 PNG
     output_path.parent.mkdir(parents=True, exist_ok=True)
